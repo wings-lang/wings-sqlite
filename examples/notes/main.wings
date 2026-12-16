@@ -1,0 +1,91 @@
+import "@sqlite" { Database, statement, transaction, query }
+
+actor Main {
+  state db: pid<Database>? = null
+  state ticket = 0
+  state result = "idle"
+
+  on save(title: str) -> bool {
+    if result == "pending" { return false }
+    if db == null { db = spawn Database() }
+    let client = db ?? fail("no database")
+    let create = statement("CREATE TABLE IF NOT EXISTS notes (title TEXT NOT NULL)", json::array([]))
+    let insert = statement("INSERT INTO notes VALUES (?)", json::array([json::str(title)]))
+    result = "pending"
+    client.ask(submit(transaction([create, insert])), timeout: 1s, then: submitted);
+    true
+  }
+
+  on list -> bool {
+    if result == "pending" { return false }
+    if db == null { db = spawn Database() }
+    let client = db ?? fail("no database")
+    result = "pending"
+    client.ask(submit(query("SELECT title FROM notes ORDER BY rowid LIMIT 50", json::array([]))), timeout: 1s, then: submitted);
+    true
+  }
+
+  on rollback -> bool {
+    if result == "pending" { return false }
+    if db == null { db = spawn Database() }
+    let client = db ?? fail("no database")
+    let first = statement("INSERT INTO notes VALUES ('discard')", json::array([]))
+    let second = statement("INSERT INTO notes VALUES (NULL)", json::array([]))
+    result = "pending"
+    client.ask(submit(transaction([first, second])), timeout: 1s, then: submitted);
+    true
+  }
+
+  on scalars -> bool {
+    if result == "pending" { return false }
+    if db == null { db = spawn Database() }
+    let client = db ?? fail("no database")
+    let params = json::array([json::int(-42), json::float(2.75), json::bool(true), json::null()])
+    result = "pending"
+    client.ask(submit(query("SELECT ?, ?, ?, ?", params)), timeout: 1s, then: submitted);
+    true
+  }
+
+  on slow -> bool {
+    if result == "pending" { return false }
+    let client = db else { return false }
+    let sql = "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 100000000) SELECT sum(n) FROM seq"
+    result = "pending"
+    ticket = 0
+    client.ask(submit(query(sql, json::array([]))), timeout: 1s, then: submitted);
+    true
+  }
+
+  on cancel -> bool {
+    let client = db else { return false }
+    if result != "pending" || ticket <= 0 { return false }
+    client.tell(cancel(ticket))
+    true
+  }
+
+  on reply submitted(id: req, res: Reply<int>) {
+    match res {
+      Reply::Ok(value) => {
+        ticket = value
+        if value > 0 { self.tell(refresh) } else { result = "busy" }
+      }
+      _ => { result = "failed" }
+    }
+  }
+
+  on refresh {
+    if let client = db { client.ask(poll(ticket), timeout: 1s, then: polled); }
+  }
+
+  on reply polled(id: req, res: Reply<str>) {
+    match res {
+      Reply::Ok(value) => {
+        result = value
+        if value == "pending" { self.send_after(5ms, refresh) }
+      }
+      _ => { result = "failed" }
+    }
+  }
+
+  on status -> str => result
+}

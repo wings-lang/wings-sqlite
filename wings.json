@@ -1,0 +1,7 @@
+{
+  "name": "wings-sqlite",
+  "kind": "lib",
+  "wings": "0.0.6",
+  "entry": "src/lib.wings",
+  "requires": ["native.db"]
+}

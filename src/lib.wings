@@ -1,0 +1,261 @@
+pub fn statement(sql: str, params: json) -> json {
+  json::object().set("sql", json::str(sql)).set("params", params)
+}
+
+pub fn query(sql: str, params: json) -> json {
+  statement(sql, params).set("op", json::str("query"))
+}
+
+pub fn execute(sql: str, params: json) -> json {
+  statement(sql, params).set("op", json::str("execute"))
+}
+
+pub fn transaction(steps: [json]) -> json {
+  json::object().set("op", json::str("transaction")).set("steps", json::array(steps))
+}
+
+pub fn cell(result: json, row: int, column: int) -> json? {
+  if let rows = result.get("rows") {
+    if let values = rows.at(row) { return values.at(column) }
+  }
+  null
+}
+
+fn text(doc: json, key: str) -> str {
+  let value = doc.get(key) ?? json::null()
+  value.as_str() ?? ""
+}
+
+fn arguments(doc: json) -> json {
+  doc.get("params") ?? json::null()
+}
+
+fn valid(item: json, reading: bool) -> bool {
+  let sql = text(item, "sql").bytes()
+  var start = 0
+  while start < sql.len() && sql.at(start) <= 32 { start += 1 }
+  var verb = b""
+  while start < sql.len() && verb.len() < 10 {
+    let byte = sql.at(start) | 32
+    if byte < 97 || byte > 122 { break }
+    verb = verb + bytes::fill(1, byte)
+    start += 1
+  }
+  let allowed = match verb.to_str() {
+    "select" | "with" => reading
+    "create" | "drop" | "alter" | "insert" | "update" | "delete" | "replace" => !reading
+    _ => false
+  }
+  let params = arguments(item)
+  if !allowed || params.kind() != 5 || params.len() > 128 { return false }
+  var index = 0
+  while index < params.len() {
+    let value = params.at(index) ?? json::null()
+    if value.kind() > 4 { return false }
+    index += 1
+  }
+  true
+}
+
+struct Cursor { reading: bool, index: int, parameter: int, width: int, changes: int, opened: bool }
+
+pub actor Database {
+  native db(sqlite3, sqlite3) {
+    resource<sqlite3>
+    resource<sqlite3_stmt>
+    fn open(config, out<sqlite3>) -> int = sqlite3_open
+    fn close(take<sqlite3>) -> int = sqlite3_close_v2
+    fn timeout(borrow<sqlite3>, i32) -> int = sqlite3_busy_timeout
+    fn limit(borrow<sqlite3>, constant<SQLITE_LIMIT_ATTACHED>, i32) -> int = sqlite3_limit
+    fn control(borrow<sqlite3>, str, nil, nil, nil) -> int = sqlite3_exec
+    fn changes(borrow<sqlite3>) -> int = sqlite3_total_changes
+    fn prepare(borrow<sqlite3>, str, len, out<sqlite3_stmt>, tail) -> int = sqlite3_prepare_v2
+    fn readonly(borrow<sqlite3_stmt>) -> int = sqlite3_stmt_readonly
+    fn columns(borrow<sqlite3_stmt>) -> int = sqlite3_column_count
+    fn parameters(borrow<sqlite3_stmt>) -> int = sqlite3_bind_parameter_count
+    fn bind_null(borrow<sqlite3_stmt>, i32) -> int = sqlite3_bind_null
+    fn bind_int(borrow<sqlite3_stmt>, i32, int) -> int = sqlite3_bind_int64
+    fn bind_float(borrow<sqlite3_stmt>, i32, float) -> int = sqlite3_bind_double
+    fn bind_text(borrow<sqlite3_stmt>, i32, str, len, constant<SQLITE_TRANSIENT>) -> int = sqlite3_bind_text
+    fn step(borrow<sqlite3_stmt>) -> int = sqlite3_step
+    fn kind(borrow<sqlite3_stmt>, i32) -> int = sqlite3_column_type
+    fn integer(borrow<sqlite3_stmt>, i32) -> int = sqlite3_column_int64
+    fn real(borrow<sqlite3_stmt>, i32) -> float = sqlite3_column_double
+    fn string(borrow<sqlite3_stmt>, i32) -> bytes<sqlite3_column_bytes> = sqlite3_column_text
+    fn finish(take<sqlite3_stmt>) -> int = sqlite3_finalize
+  }
+
+  state pending: req? = null
+  state ticket = 0
+  state outcome = "idle"
+  state phase = "idle"
+  state steps = json::array([])
+  state cursor = Cursor(false, 0, 0, 0, 0, false)
+  state rows = json::array([])
+  state row = json::array([])
+
+  on submit(request: json) -> int {
+    if pending != null { return 0 }
+    if request.render().bytes().len() > 32768 { return 0 }
+    let op = text(request, "op")
+    let batch = match op {
+      "transaction" => request.get("steps") ?? json::null()
+      "query" | "execute" => json::array([request])
+      _ => json::null()
+    }
+    if batch.kind() != 5 || batch.len() < 1 || batch.len() > 32 { return 0 }
+    var index = 0
+    while index < batch.len() {
+      if !valid(batch.at(index) ?? json::null(), op == "query") { return 0 }
+      index += 1
+    }
+    steps = batch
+    rows = json::array([])
+    cursor = Cursor(op == "query", 0, 0, 0, 0, cursor.opened)
+    if cursor.opened {
+      phase = "baseline"
+      pending = native_async(db::changes(), 5s, then: finished)
+    } else {
+      phase = "open"
+      pending = native_async(db::open(), 5s, then: finished)
+    }
+    outcome = "pending"
+    ticket += 1
+    ticket
+  }
+
+  on poll(id: int) -> str {
+    if id <= 0 || id != ticket { return "unknown" }
+    outcome
+  }
+
+  on cancel(id: int) {
+    if id == ticket {
+      if let active = pending { active.cancel() }
+    }
+  }
+
+  on reply finished(id: req, res: Reply<bytes>) {
+    let active = pending else { return }
+    if id != active { return }
+    pending = null
+    let Reply::Ok(data) = res else {
+      cursor.opened = false
+      outcome = match res {
+        Reply::Timeout => "timeout"
+        Reply::Cancelled => "cancelled"
+        _ => "failed"
+      }
+      return
+    }
+    let code = if data.len() == 8 { data.i64_at(0) } else { 0 }
+    let item = steps.at(cursor.index) ?? json::null()
+    let params = arguments(item)
+    var next = "abort"
+    match phase {
+      "open" => {
+        if code == 0 { cursor.opened = true; next = "timeout" } else { next = "close" }
+      }
+      "timeout" => { if code == 0 { next = "limit" } else { next = "close" } }
+      "limit" => { next = "baseline" }
+      "baseline" => {
+        cursor.changes = code
+        next = if cursor.reading { "prepare" } else { "begin" }
+      }
+      "begin" => { next = if code == 0 { "prepare" } else { "failed" } }
+      "prepare" => { next = if code == 0 { "readonly" } else { "rollback" } }
+      "readonly" => { if (code != 0) == cursor.reading { next = "columns" } }
+      "columns" => {
+        if (code > 0) == cursor.reading && code <= 64 { cursor.width = code; next = "parameters" }
+      }
+      "parameters" => {
+        cursor.parameter = 0
+        if code == params.len() { next = "bind" }
+      }
+      "bind" => { if code == 0 { next = "bind" } }
+      "step" => {
+        if code == 101 { next = "finish" }
+        if code == 100 && cursor.reading && rows.len() < 256 { row = json::array([]); next = "kind" }
+      }
+      "kind" => {
+        next = match code {
+          1 => "integer"
+          2 => "real"
+          3 => "string"
+          5 => "append"
+          _ => "abort"
+        }
+      }
+      "integer" | "real" | "string" => { next = "append" }
+      "finish" => {
+        cursor.index += 1
+        next = if code != 0 { "rollback" } else if cursor.reading { "result" } else if cursor.index < steps.len() { "prepare" } else { "changes" }
+      }
+      "changes" => { cursor.changes = code - cursor.changes; next = "commit" }
+      "commit" => { next = if code == 0 { "result" } else { "rollback" } }
+      "abort" => { next = "rollback" }
+      "rollback" => { next = if code == 0 { "failed" } else { "close" } }
+      "close" => { cursor.opened = false; next = "failed" }
+      _ => { next = "close" }
+    }
+    if next == "append" {
+      if data.len() > 8192 { next = "abort" } else {
+        let value = match phase {
+          "integer" => json::int(code)
+          "real" => json::parse(data.to_str()) ?? json::null()
+          "string" => json::str(data.to_str())
+          _ => json::null()
+        }
+        if rows.render().bytes().len() + row.render().bytes().len() + value.render().bytes().len() > 48000 {
+          next = "abort"
+        } else {
+          row = row.push(value)
+          next = "kind"
+          if row.len() == cursor.width { rows = rows.push(row); next = "step" }
+        }
+      }
+    }
+    if next == "bind" && cursor.parameter == params.len() { next = "step" }
+    if next == "rollback" && cursor.reading { next = "failed" }
+    phase = next
+    match phase {
+      "timeout" => { pending = native_async(db::timeout(1000), 5s, then: finished) }
+      "limit" => { pending = native_async(db::limit(0), 5s, then: finished) }
+      "baseline" | "changes" => { pending = native_async(db::changes(), 5s, then: finished) }
+      "begin" => { pending = native_async(db::control("BEGIN IMMEDIATE"), 5s, then: finished) }
+      "prepare" => {
+        let step = steps.at(cursor.index) ?? json::null()
+        pending = native_async(db::prepare(text(step, "sql")), 5s, then: finished)
+      }
+      "readonly" => { pending = native_async(db::readonly(), 5s, then: finished) }
+      "columns" => { pending = native_async(db::columns(), 5s, then: finished) }
+      "parameters" => { pending = native_async(db::parameters(), 5s, then: finished) }
+      "bind" => {
+        let value = params.at(cursor.parameter) ?? json::null()
+        cursor.parameter += 1
+        let index = cursor.parameter
+        pending = match value.kind() {
+          1 => native_async(db::bind_int(index, if value.as_bool() ?? false { 1 } else { 0 }), 5s, then: finished)
+          2 => native_async(db::bind_int(index, value.as_int() ?? 0), 5s, then: finished)
+          3 => native_async(db::bind_float(index, value.as_float() ?? 0.0), 5s, then: finished)
+          4 => native_async(db::bind_text(index, value.as_str() ?? ""), 5s, then: finished)
+          _ => native_async(db::bind_null(index), 5s, then: finished)
+        }
+      }
+      "step" => { pending = native_async(db::step(), 5s, then: finished) }
+      "kind" => { pending = native_async(db::kind(row.len()), 5s, then: finished) }
+      "integer" => { pending = native_async(db::integer(row.len()), 5s, then: finished) }
+      "real" => { pending = native_async(db::real(row.len()), 5s, then: finished) }
+      "string" => { pending = native_async(db::string(row.len()), 5s, then: finished) }
+      "finish" | "abort" => { pending = native_async(db::finish(), 5s, then: finished) }
+      "commit" => { pending = native_async(db::control("COMMIT"), 5s, then: finished) }
+      "rollback" => { pending = native_async(db::control("ROLLBACK"), 5s, then: finished) }
+      "close" => { pending = native_async(db::close(), 5s, then: finished) }
+      "result" => {
+        let reply = if cursor.reading { json::object().set("rows", rows) } else { json::object().set("changes", json::int(cursor.changes)) }
+        outcome = reply.render()
+      }
+      _ => { outcome = "failed" }
+    }
+  }
+}
