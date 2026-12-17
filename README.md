@@ -1,4 +1,4 @@
-# wings-sqlite
+# wings-sqlite 0.0.1
 
 A Wings actor for the system SQLite library. The binding declarations, parameter handling, transactions and result conversion live in `src/lib.wings`. Use a Wings toolchain with `native_async`, a host C compiler and the SQLite development headers and library. The system library must also be available on the deployment host.
 
