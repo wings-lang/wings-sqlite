@@ -94,7 +94,7 @@ pub actor Database {
   state rows = json::array([])
   state row = json::array([])
 
-  on submit(request: json) -> int {
+  pub on submit(request: json) -> int {
     if pending != null { return 0 }
     if request.render().bytes().len() > 32768 { return 0 }
     let op = text(request, "op")
@@ -124,12 +124,12 @@ pub actor Database {
     ticket
   }
 
-  on poll(id: int) -> str {
+  pub on poll(id: int) -> str {
     if id <= 0 || id != ticket { return "unknown" }
     outcome
   }
 
-  on cancel(id: int) {
+  pub on cancel(id: int) {
     if id == ticket {
       if let active = pending { active.cancel() }
     }

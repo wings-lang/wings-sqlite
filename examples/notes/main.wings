@@ -81,7 +81,7 @@ actor Main {
     match res {
       Reply::Ok(value) => {
         result = value
-        if value == "pending" { self.send_after(5ms, refresh) }
+        if value == "pending" { let _ = self.send_after(5ms, refresh) }
       }
       _ => { result = "failed" }
     }
